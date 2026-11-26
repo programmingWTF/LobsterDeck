@@ -13,7 +13,7 @@ import re
 import secrets
 import subprocess
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -29,6 +29,14 @@ STATE_DIR = Path(os.environ.get("LOBSTERDECK_STATE", "/vol1/1000/Docker/LobsterD
 STATE_DIR.mkdir(parents=True, exist_ok=True)
 PORT = int(os.environ.get("LOBSTERDECK_PORT", "3320"))
 APP_VERSION = "1.0.0"
+
+# --- messages (2026-11-03) -------------------------------------------------
+# 任意 Agent 用 LobsterDeck 的 Bearer token 就能推消息到 iPhone。
+# 默认只入库（App 拉取 + 角标）；若配置了 APNs 密钥则同时发真推送。
+MESSAGES_FILE = STATE_DIR / "messages.json"
+MESSAGES_MAX = 500
+_messages_lock = __import__("threading").Lock()
+DEVICE_TOKEN_FILE = STATE_DIR / "apns_device_token.txt"
 
 
 def now_iso() -> str:
@@ -331,9 +339,12 @@ def agent_of(files: list, trailer: str = "", author: str = ""):
     return max(counts, key=counts.get) if counts else None
 
 
-def commits(limit: int = 60, path: str = "Memory") -> list:
+def commits(limit: int = 60, path: str = "Memory", since: str | None = None) -> list:
     refresh_repo()
-    raw = git("log", stats_rev(), f"-{limit}", "--date=iso-strict",
+    # 2026-11-26: 支持按日期取提交。窗口类统计（近 30 天）必须用 --since，
+    # 不能用条数上限 —— 提交密集时 -400 只能覆盖约 10 天。
+    rng = [f"--since={since}"] if since else [f"-{limit}"]
+    raw = git("log", stats_rev(), *rng, "--date=iso-strict",
               "--pretty=format:@@@%H%x1f%an%x1f%ad%x1f%s"
               "%x1f%(trailers:key=Agent,valueonly,separator=%x2C)",
               "--name-only", "--", path)
@@ -363,6 +374,7 @@ def _age_days(s: str) -> float:
 
 def agents_overview() -> list:
     cs = commits(600)
+    cs30 = commits(since="32 days ago")
     by = {}
     for c in cs:
         a = c["agent"]
@@ -393,7 +405,7 @@ def agents_overview() -> list:
     for d in by.values():
         d["files"] = len(d["files"])
         d.setdefault("touches", 0)
-        d["commits_30d"] = sum(1 for c in cs if c["agent"] == d["agent"] and _age_days(c["date"]) <= 30)
+        d["commits_30d"] = sum(1 for c in cs30 if c["agent"] == d["agent"] and _age_days(c["date"]) <= 30)
         d["color"] = agent_color(d["agent"])
         d["icon"] = agent_icon(d["agent"])
         out.append(d)
@@ -481,17 +493,22 @@ def repo_stats() -> dict:
     with_md = [d for d in dirs if any(d.rglob("*.md"))]
     md_count = sum(1 for d in dirs for _ in d.rglob("*.md"))
 
-    cs = commits(400)
-    daily = {}
+    # 2026-11-26: 之前用 commits(400) 截条数，提交密集时 30 天窗口实际只覆盖
+    # 约 10 天，图表显示成 10 根柱子。改为按日期取，并把没有提交的日子补 0，
+    # 保证「近 30 天」恒定 30 根柱子。
+    daily_days = 30
+    cs = commits(since=f"{daily_days + 2} days ago")
+    today = datetime.now().astimezone().date()
+    window = [(today - timedelta(days=i)).isoformat() for i in range(daily_days - 1, -1, -1)]
+    daily = {day: {} for day in window}
     for c in cs:
         day = (c["date"] or "")[:10]
-        if not day:
+        if day not in daily:
             continue
-        slot = daily.setdefault(day, {})
         who = c["agent"] or "Other"
-        slot[who] = slot.get(who, 0) + 1
+        daily[day][who] = daily[day].get(who, 0) + 1
     series = []
-    for day in sorted(daily):
+    for day in window:
         agents = daily[day]
         series.append({"date": day, "total": sum(agents.values()),
                        "agents": [{"agent": a, "count": n, "color": agent_color(a)}
@@ -503,7 +520,7 @@ def repo_stats() -> dict:
         "memory_dirs": len(dirs), "memory_dirs_with_md": len(with_md),
         "markdown_files": md_count,
         "agents": len(dirs),
-        "daily": series[-30:],
+        "daily": series,
     }
 
 
@@ -614,6 +631,148 @@ def memory_read(rel: str) -> dict:
         html = md_mod.markdown(raw, extensions=["fenced_code", "tables", "sane_lists"])
         return {"name": p.name, "path": rel, "kind": "markdown", "html": html}
     return {"name": p.name, "path": rel, "kind": "text", "text": raw}
+
+
+# messages ------------------------------------------------------------------
+def _load_messages() -> list:
+    if MESSAGES_FILE.exists():
+        try:
+            return json.loads(MESSAGES_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return []
+
+
+def _save_messages(msgs: list) -> None:
+    tmp = MESSAGES_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(msgs, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, MESSAGES_FILE)
+
+
+def _apns_enabled() -> bool:
+    return bool(os.environ.get("APNS_KEY_PATH") and os.environ.get("APNS_KEY_ID")
+                and os.environ.get("APNS_TEAM_ID") and os.environ.get("APNS_BUNDLE_ID"))
+
+
+def _device_token() -> str:
+    try:
+        return DEVICE_TOKEN_FILE.read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
+
+
+def _save_device_token(token: str) -> None:
+    token = (token or "").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{64,160}", token):
+        raise ValueError("bad device token")
+    tmp = DEVICE_TOKEN_FILE.with_suffix(".tmp")
+    tmp.write_text(token + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, DEVICE_TOKEN_FILE)
+
+
+def _push_status() -> dict:
+    return {"key": _apns_enabled(), "device_registered": bool(_device_token()),
+            "ready": _apns_enabled() and bool(_device_token())}
+
+
+def _apns_push(device_token: str, title: str, body: str, agent: str) -> bool:
+    """发一条 APNs 推送（HTTP/2）。需要 APNS_* 环境变量 + PyJWT + httpx+h2。
+
+APNs 只接受 HTTP/2（urllib 的 HTTP/1.1 会被直接拒连），所以必须用 httpx[http2]。
+配置（已写入 systemd drop-in `lobsterdeck.service.d/apns.conf`）：
+  APNS_KEY_PATH / APNS_KEY_ID / APNS_TEAM_ID / APNS_BUNDLE_ID
+  APNS_PRODUCTION=1   # 正式环境；留空 = 沙盒（Xcode 直装的 App 走沙盒）
+任何缺失/异常都返回 False，不影响入库。
+"""
+    try:
+        import jwt  # type: ignore
+        import httpx  # type: ignore
+        from cryptography.hazmat.primitives.serialization import load_pem_private_key  # type: ignore
+    except Exception:
+        return False
+    key_path = os.environ["APNS_KEY_PATH"]
+    key_id, team_id = os.environ["APNS_KEY_ID"], os.environ["APNS_TEAM_ID"]
+    bundle = os.environ["APNS_BUNDLE_ID"]
+    host = "api.push.apple.com" if os.environ.get("APNS_PRODUCTION") else "api.sandbox.push.apple.com"
+    try:
+        priv = open(key_path, "rb").read()
+        load_pem_private_key(priv, password=None)  # 校验密钥可读
+        token = jwt.encode({"iss": team_id, "iat": int(time.time())},
+                           priv, algorithm="ES256", headers={"kid": key_id})
+        payload = json.dumps({"aps": {"alert": {"title": title, "body": body},
+                                     "sound": "default"},
+                              "agent": agent}).encode()
+        with httpx.Client(http2=True, timeout=15) as c:
+            r = c.post(f"https://{host}/3/device/{device_token}",
+                       content=payload,
+                       headers={"authorization": "bearer " + token,
+                                "apns-topic": bundle,
+                                "content-type": "application/json"})
+            return r.status_code == 200
+    except Exception:
+        return False
+
+
+def post_message(agent: str, title: str, body: str, push: bool = False) -> dict:
+    with _messages_lock:
+        msgs = _load_messages()
+        mid = secrets.token_hex(8)
+        msg = {"id": mid, "agent": agent, "title": title, "body": body,
+               "ts": now_iso(), "read": False}
+        msgs.insert(0, msg)
+        msgs = msgs[:MESSAGES_MAX]
+        _save_messages(msgs)
+    pushed = False
+    if push and _apns_enabled():
+        dt = _device_token()
+        if dt:
+            pushed = _apns_push(dt, title, body, agent)
+    return {"id": mid, "pushed": pushed}
+
+
+def list_messages(unread_only: bool = False, limit: int = 200) -> dict:
+    msgs = _load_messages()
+    unread = sum(1 for m in msgs if not m.get("read"))
+    if unread_only:
+        msgs = [m for m in msgs if not m.get("read")]
+    return {"items": msgs[:limit], "unread": unread}
+
+
+def mark_read(msg_id: str) -> bool:
+    with _messages_lock:
+        msgs = _load_messages()
+        hit = False
+        for m in msgs:
+            if m["id"] == msg_id:
+                m["read"] = True
+                hit = True
+        if hit:
+            _save_messages(msgs)
+        return hit
+
+
+def mark_all_read() -> int:
+    with _messages_lock:
+        msgs = _load_messages()
+        n = 0
+        for m in msgs:
+            if not m.get("read"):
+                m["read"] = True
+                n += 1
+        if n:
+            _save_messages(msgs)
+        return n
+
+
+def delete_message(msg_id: str) -> bool:
+    with _messages_lock:
+        msgs = _load_messages()
+        kept = [m for m in msgs if m["id"] != msg_id]
+        if len(kept) == len(msgs):
+            return False
+        _save_messages(kept)
+        return True
 
 
 def save_upload(rel_dir: str, name: str, data: bytes) -> dict:
@@ -750,7 +909,8 @@ class Handler(BaseHTTPRequestHandler):
         p, q = u.path, parse_qs(u.query)
         try:
             if p == "/api/v1/health":
-                self._json(200, {"ok": True, "version": APP_VERSION, "time": now_iso()})
+                self._json(200, {"ok": True, "version": APP_VERSION, "time": now_iso(),
+                                 "push": _push_status()})
                 return
             if not self._guard():
                 return
@@ -790,6 +950,13 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(404, {"error": "not found"})
                 else:
                     self._raw(200, target.read_bytes(), "application/octet-stream")
+            elif p == "/api/v1/messages":
+                unread_only = q.get("unread", [""])[0] in ("1", "true")
+                limit = min(int(q.get("limit", ["200"])[0]), 500)
+                self._json(200, list_messages(unread_only, limit))
+            elif p == "/api/v1/messages/unread":
+                unread = sum(1 for m in _load_messages() if not m.get("read"))
+                self._json(200, {"unread": unread})
             elif p == "/api/v1/agents":
                 self._json(200, {"items": agents_overview()})
             elif p == "/api/v1/agents/commit":
@@ -878,6 +1045,15 @@ class Handler(BaseHTTPRequestHandler):
                 save_layout(layout)
                 self._json(200, {"ok": True, "removed": mod_id})
                 return
+            if path.startswith("/api/v1/messages/"):
+                mid = unquote(path[len("/api/v1/messages/"):])
+                if not mid:
+                    raise ValueError("message id required")
+                if delete_message(mid):
+                    self._json(200, {"ok": True, "removed": mid})
+                else:
+                    self._json(404, {"error": "message not found"})
+                return
             self._json(404, {"error": "not found"})
         except Exception as e:
             self._json(400, {"error": str(e)[:300]})
@@ -888,6 +1064,32 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         p, q = u.path, parse_qs(u.query)
         try:
+            if p == "/api/v1/messages":
+                d = read_json(self)
+                agent = str(d.get("agent") or "Agent").strip()[:64]
+                title = str(d.get("title") or "").strip()[:120]
+                body = str(d.get("body") or d.get("text") or "").strip()[:2000]
+                push = bool(d.get("push"))
+                if not title and not body:
+                    raise ValueError("title or body required")
+                res = post_message(agent, title, body, push)
+                self._json(200, dict(res, ok=True))
+                return
+            if p == "/api/v1/messages/device":
+                tok = read_json(self).get("token", "")
+                _save_device_token(str(tok))
+                self._json(200, {"ok": True, "registered": True})
+                return
+            if p == "/api/v1/messages/read-all":
+                self._json(200, {"ok": True, "marked": mark_all_read()})
+                return
+            if p == "/api/v1/messages/read":
+                mid = read_json(self).get("id", "")
+                if mark_read(mid):
+                    self._json(200, {"ok": True})
+                else:
+                    self._json(404, {"error": "message not found"})
+                return
             if p == "/api/v1/files/upload":
                 rel_dir = q.get("path", [""])[0]
                 name = q.get("name", [""])[0]

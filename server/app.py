@@ -58,12 +58,44 @@ def load_token() -> str:
 
 API_TOKEN = load_token()
 
+# --- per-agent tokens (2026-11-29) ------------------------------------------
+# STATE_DIR/agent_tokens.json: {"XiaoDou": "<token>", ...}
+# 保留全局 token.txt（= OpenClaw/历史调用方），另发各 Agent 独立 token。
+AGENT_TOKENS_FILE = STATE_DIR / "agent_tokens.json"
+_agent_tokens_cache = {"mtime": None, "map": {}}
 
-def authed(handler) -> bool:
+
+def load_agent_tokens() -> dict:
+    try:
+        st = AGENT_TOKENS_FILE.stat()
+    except OSError:
+        return {}
+    if _agent_tokens_cache["mtime"] != st.st_mtime:
+        try:
+            raw = json.loads(AGENT_TOKENS_FILE.read_text(encoding="utf-8"))
+            m = {v: k for k, v in raw.items() if isinstance(v, str) and v}
+        except Exception:
+            m = {}
+        _agent_tokens_cache["mtime"] = st.st_mtime
+        _agent_tokens_cache["map"] = m
+    return _agent_tokens_cache["map"]
+
+
+def authed_agent(handler):
     h = handler.headers.get("Authorization", "")
     if not h.startswith("Bearer "):
-        return False
-    return hmac.compare_digest(h[7:].strip(), API_TOKEN)
+        return None
+    tok = h[7:].strip()
+    if hmac.compare_digest(tok, API_TOKEN):
+        return "OpenClaw"
+    for t, name in load_agent_tokens().items():
+        if hmac.compare_digest(tok, t):
+            return name
+    return None
+
+
+def authed(handler) -> bool:
+    return authed_agent(handler) is not None
 
 
 def read_json(handler) -> dict:

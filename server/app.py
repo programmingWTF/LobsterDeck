@@ -271,7 +271,7 @@ AGENT_LABELS = {
     "Qoder": "Qoder", "KimiCode": "Kimi Code", "ZCode": "Z Code",
     "DeepSeekHarness": "DeepSeek Harness", "WorkBuddy": "WorkBuddy", "Reasonix": "Reasonix",
     "Pi": "Pi", "OpenCode": "OpenCode", "Cursor": "Cursor", "Antigravity": "Antigravity",
-    "Codex": "Codex", "Gemini": "Gemini",
+    "Codex": "Codex", "Gemini": "Gemini", "XiaoDou": "小豆",
 }
 
 
@@ -438,7 +438,7 @@ AGENT_COLORS = {
     "DeepSeekHarness": "#4D6BFE", "WorkBuddy": "#F2B01E", "Reasonix": "#FF5C8A",
     "Pi": "#14B8A6", "OpenCode": "#A3E635", "Cursor": "#C7C9D1",
     "Antigravity": "#8B5CF6", "Codex": "#10A37F", "Gemini": "#4285F4",
-    "Muse": "#1877F2",
+    "Muse": "#1877F2", "XiaoDou": "#C96442",
 }
 FALLBACK_COLORS = ["#FF7A18", "#4D6BFE", "#2FBF71", "#FF5C8A", "#8B5CF6", "#F2B01E"]
 
@@ -451,7 +451,7 @@ ICON_MAP = {
     "KimiCode": "kimi.png", "Pi": "pi.png", "Qoder": "qoder.png",
     "Reasonix": "reasonix.png", "Antigravity": "antigravity.png",
     "WorkBuddy": "workbuddy.png", "ZCode": "zcode.png",
-    "Muse": "muse.png",
+    "Muse": "muse.png", "XiaoDou": "xiaodou.png",
 }
 
 
